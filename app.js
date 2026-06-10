@@ -200,7 +200,6 @@ function renderOverview() {
   const gross = sum(monthShifts, shiftPay);
   const hours = sum(monthShifts, shiftHours);
   const todayShifts = shiftsForDate(todayISO());
-  const upcoming = state.shifts.filter((shift) => shift.date >= todayISO()).sort((a, b) => `${a.date}${a.start}`.localeCompare(`${b.date}${b.start}`)).slice(0, 4);
   const forecast = calculateForecast();
   const chart = earningsPath(monthShifts, now);
   return `${header(`${greeting()}${state.settings.name ? `, ${state.settings.name}` : ""}`, dateLabel(todayISO(), { weekday: "long", day: "numeric", month: "long" }))}
@@ -211,12 +210,11 @@ function renderOverview() {
       <div class="summary-row"><div class="mini-metric"><strong>${hours.toFixed(1)}</strong><span>Hours</span></div><div class="mini-metric"><strong>${monthShifts.length}</strong><span>Shifts</span></div><div class="mini-metric"><strong>${money(gross * state.settings.superRate / 100, 0)}</strong><span>Super</span></div></div>
     </section>
     <section class="section"><div class="section-heading"><div><h2>Today</h2><p class="subtle">Quick overview</p></div></div>${todayShifts.length ? `<div class="card list">${todayShifts.map(shiftRow).join("")}</div>` : `<div class="today-card card"><div><div class="today-icon">${icon("calendar")}</div><h2>Off</h2><p class="subtle">No shifts planned</p><button class="primary-button" data-action="add-shift">Plan a shift</button></div></div>`}</section>
-    <section class="section"><div class="section-heading"><div><h2>Upcoming shifts</h2><p class="subtle">Your next scheduled work</p></div><button class="link-button" data-view="schedule">Calendar</button></div>${upcoming.length ? `<div class="card list">${upcoming.map(shiftRow).join("")}</div>` : emptyCard("calendar", "No planned shifts", "Add a shift to start your schedule.")}</section>
     <section class="section"><div class="section-heading"><div><h2>Forecasts</h2><p class="subtle">Based on your current work pattern</p></div></div><div class="forecast-strip">
-      ${forecastCard("This month", forecast.month, "Scheduled and projected")}
-      ${forecastCard("Next 30 days", forecast.next30, "Booked shift earnings")}
-      ${forecastCard("After estimated tax", forecast.net, `${state.settings.taxRate}% set aside`)}
-      ${forecastCard("Estimated super", forecast.super, `${state.settings.superRate}% of gross`)}
+      ${forecastCard("This month", forecast.month, "Scheduled shifts plus a projection based on earnings recorded so far this month.")}
+      ${forecastCard("Next 30 days", forecast.next30, "Total estimated earnings from shifts already scheduled in the next 30 days.")}
+      ${forecastCard("After estimated tax", forecast.net, `Monthly forecast after setting aside your chosen ${state.settings.taxRate}% tax estimate.`)}
+      ${forecastCard("Estimated super", forecast.super, `${state.settings.superRate}% of the forecast monthly gross earnings.`)}
     </div></section>
     <section class="section"><div class="section-heading"><div><h2>Active goals</h2><p class="subtle">Track earnings and hours</p></div><button class="link-button" data-action="add-goal">Add goal</button></div>${renderGoals(gross, hours)}</section>`;
 }
@@ -230,7 +228,7 @@ function emptyCard(iconName, title, copy) {
 }
 
 function forecastCard(title, value, copy) {
-  return `<article class="forecast-card card"><span class="pill">${icon("trend")} Unlocked</span><div class="metric-big">${money(value, 0)}</div><h3>${esc(title)}</h3><p class="subtle">${esc(copy)}</p></article>`;
+  return `<article class="forecast-card card"><h3>${esc(title)}</h3><div class="metric-big">${money(value, 0)}</div><p class="subtle forecast-explanation">${esc(copy)}</p></article>`;
 }
 
 function calculateForecast() {
@@ -437,7 +435,7 @@ function renderSettings() {
 }
 
 function settingInput(title, copy, key, value, type, step = "", suffix = "") {
-  return `<div class="settings-row"><div class="content"><label for="setting-${key}">${esc(title)}</label><small>${esc(copy)}</small></div><div style="display:flex;align-items:center;gap:5px"><input id="setting-${key}" data-setting="${key}" type="${type}" value="${esc(value)}" ${step ? `step="${step}"` : ""}>${suffix ? `<small>${suffix}</small>` : ""}</div></div>`;
+  return `<div class="settings-row"><div class="content"><label for="setting-${key}">${esc(title)}</label><small>${esc(copy)}</small></div><div class="setting-control"><input id="setting-${key}" data-setting="${key}" type="${type}" value="${esc(value)}" ${step ? `step="${step}"` : ""}>${suffix ? `<span class="setting-suffix">${suffix}</span>` : `<span class="setting-suffix" aria-hidden="true"></span>`}</div></div>`;
 }
 function settingToggle(title, copy, key, checked) { return `<div class="settings-row"><div class="content"><strong>${esc(title)}</strong><small>${esc(copy)}</small></div><input class="toggle" data-setting="${key}" type="checkbox" ${checked ? "checked" : ""}></div>`; }
 function actionSetting(title, copy, action, iconName, danger = false) { return `<button class="list-row ${danger ? "danger" : ""}" data-action="${action}"><span class="leading">${icon(iconName)}</span><span class="content"><strong>${esc(title)}</strong><span>${esc(copy)}</span></span>${icon("chevron")}</button>`; }
@@ -449,9 +447,10 @@ function openShift(id = null, date = selectedDate || todayISO()) {
     <div class="estimate-card card"><div><span class="subtle">Estimated earnings</span><strong id="shiftEstimate">${money(shiftPay(shift))}</strong></div><div><span class="pill" id="shiftHours">${shiftHours(shift).toFixed(1)} h</span><span class="pill" style="margin-top:7px">${shift.breakMinutes} min break</span></div></div>
     <input type="hidden" name="id" value="${esc(shift.id)}">
     <section class="form-section"><h3>${icon("briefcase")} Title and location</h3><div class="form-card card"><label class="field"><span>Title</span><input name="title" value="${esc(shift.title)}" required></label><label class="field"><span>Location (optional)</span><input name="location" value="${esc(shift.location)}"></label><span class="field"><span>Colour</span><span class="colour-row">${colours.map((colour) => `<button type="button" class="colour-choice ${shift.colour === colour ? "is-active" : ""}" data-action="choose-shift-colour" data-colour="${colour}" style="--choice:${colour}"></button>`).join("")}</span><input type="hidden" name="colour" value="${esc(shift.colour)}"></span></div></section>
-    <section class="form-section"><h3>${icon("calendar")} Date</h3><div class="form-card card"><label class="field"><span>Shift date</span><input name="date" type="date" value="${shift.date}" required></label><div class="template-row"><button type="button" class="template-button" data-action="set-shift-date" data-offset="0">Today</button><button type="button" class="template-button" data-action="set-shift-date" data-offset="1">Tomorrow</button><button type="button" class="template-button" data-action="set-shift-date" data-offset="2">Day after tomorrow</button></div></div></section>
-    <section class="form-section"><h3>${icon("clock")} Working time</h3><div class="form-card card"><div class="form-grid"><label class="field"><span>Start</span><input name="start" type="time" value="${shift.start}" required></label><label class="field"><span>End</span><input name="end" type="time" value="${shift.end}" required></label></div><label class="field"><span>Unpaid break (minutes)</span><input name="breakMinutes" type="number" min="0" step="5" value="${shift.breakMinutes}"></label><div class="template-row">${[0, 15, 30, 45, 60].map((minutes) => `<button type="button" class="template-button" data-action="set-break" data-minutes="${minutes}">${minutes ? `${minutes} min` : "None"}</button>`).join("")}</div></div></section>
-    <section class="form-section"><h3>${icon("money")} Pay estimate</h3><div class="form-card card"><label class="field"><span>Hourly wage (A$)</span><input name="wage" type="number" min="0" step="0.01" value="${shift.wage}"></label><div class="settings-row" style="padding:8px 3px"><div class="content"><strong>Calculate premiums</strong><small>Weekend, evening, public holiday, and overtime</small></div><input class="toggle" name="premiums" type="checkbox" ${shift.premiums ? "checked" : ""}></div><div class="settings-row" style="padding:8px 3px"><div class="content"><strong>Public holiday</strong><small>Use your configured public holiday multiplier</small></div><input class="toggle" name="publicHoliday" type="checkbox" ${shift.publicHoliday ? "checked" : ""}></div></div></section>
+    <section class="form-section"><h3>${icon("calendar")} Date</h3><div class="form-card card"><label class="field"><span>Shift date</span><input name="date" type="date" value="${shift.date}" required></label><div class="quick-choice-grid date-choices"><button type="button" class="template-button" data-action="set-shift-date" data-offset="0">Today</button><button type="button" class="template-button" data-action="set-shift-date" data-offset="1">Tomorrow</button><button type="button" class="template-button" data-action="set-shift-date" data-offset="2">Day after tomorrow</button></div></div></section>
+    ${existing ? "" : `<section class="form-section"><h3>${icon("calendar")} Batch add</h3><div class="form-card card"><label class="field"><span>Repeat this shift</span><select name="repeat"><option value="once">This day only</option><option value="daily-week">Every day for 1 week</option><option value="weekdays-month">Weekdays for 4 weeks</option><option value="weekly-month">Same weekday for 4 weeks</option></select></label><div class="notice batch-note">${icon("info")}<span id="batchSummary">One shift will be added.</span></div></div></section>`}
+    <section class="form-section"><h3>${icon("clock")} Working time</h3><div class="form-card card"><div class="form-grid"><label class="field"><span>Start</span><input name="start" type="time" value="${shift.start}" required></label><label class="field"><span>End</span><input name="end" type="time" value="${shift.end}" required></label></div><label class="field"><span>Unpaid break (minutes)</span><input name="breakMinutes" type="number" min="0" step="5" value="${shift.breakMinutes}"></label><div class="quick-choice-grid break-choices">${[0, 15, 30, 45, 60].map((minutes) => `<button type="button" class="template-button" data-action="set-break" data-minutes="${minutes}">${minutes ? `${minutes} min` : "None"}</button>`).join("")}</div></div></section>
+    <section class="form-section"><h3>${icon("money")} Pay estimate</h3><div class="form-card card"><label class="field"><span>Hourly wage (A$)</span><input name="wage" type="number" min="0" step="0.01" value="${shift.wage}"></label><div class="shift-toggle-row"><div class="content"><strong>Calculate premiums</strong><small>Weekend, evening, public holiday, and overtime</small></div><input class="toggle" name="premiums" type="checkbox" ${shift.premiums ? "checked" : ""}></div><div class="shift-toggle-row"><div class="content"><strong>Public holiday</strong><small>Use your configured public holiday multiplier</small></div><input class="toggle" name="publicHoliday" type="checkbox" ${shift.publicHoliday ? "checked" : ""}></div></div></section>
     <section class="form-section"><h3>${icon("receipt")} Notes</h3><div class="form-card card"><label class="field"><span>Additional info (optional)</span><textarea name="notes">${esc(shift.notes)}</textarea></label></div></section>
     <section class="form-section"><h3>${icon("calendar")} Templates</h3><div class="form-card card"><div class="template-row">${state.templates.map((template) => `<button type="button" class="template-button" data-action="apply-template" data-id="${template.id}">${esc(template.name)}</button>`).join("")}</div><div class="action-row"><button type="button" class="secondary-button" data-action="save-template">Save as template</button>${existing ? `<button type="button" class="danger-button" data-action="delete-shift" data-id="${existing.id}">Delete</button>` : ""}</div></div></section>
   </form>`;
@@ -465,14 +464,33 @@ function shiftFromForm() {
   return { id: data.get("id") || uid("shift"), title: data.get("title").trim() || "Shift", location: data.get("location").trim(), date: data.get("date"), start: data.get("start"), end: data.get("end"), breakMinutes: Number(data.get("breakMinutes") || 0), wage: Number(data.get("wage") || state.settings.hourlyRate), premiums: data.get("premiums") === "on", publicHoliday: data.get("publicHoliday") === "on", notes: data.get("notes").trim(), colour: data.get("colour") || state.settings.accent };
 }
 
+function batchDates(startDate, repeat) {
+  const start = parseDate(startDate);
+  if (repeat === "daily-week") return Array.from({ length: 7 }, (_, index) => localISO(addDays(start, index)));
+  if (repeat === "weekly-month") return Array.from({ length: 4 }, (_, index) => localISO(addDays(start, index * 7)));
+  if (repeat === "weekdays-month") {
+    return Array.from({ length: 28 }, (_, index) => addDays(start, index))
+      .filter((date) => ![0, 6].includes(date.getDay()))
+      .map(localISO);
+  }
+  return [startDate];
+}
+
 function updateShiftEstimate() {
   const form = document.querySelector("#shiftForm");
   if (!form) return;
   const shift = shiftFromForm();
+  const repeat = form.elements.repeat?.value || "once";
+  const dates = batchDates(shift.date, repeat);
+  const total = sum(dates, (date) => shiftPay({ ...shift, date }));
   const estimate = document.querySelector("#shiftEstimate");
   const hours = document.querySelector("#shiftHours");
-  if (estimate) estimate.textContent = money(shiftPay(shift));
-  if (hours) hours.textContent = `${shiftHours(shift).toFixed(1)} h`;
+  const batchSummary = document.querySelector("#batchSummary");
+  if (estimate) estimate.textContent = money(total);
+  if (hours) hours.textContent = dates.length > 1 ? `${dates.length} shifts` : `${shiftHours(shift).toFixed(1)} h`;
+  if (batchSummary) batchSummary.textContent = dates.length === 1
+    ? "One shift will be added."
+    : `${dates.length} shifts will be added from ${dateLabel(dates[0], { day: "numeric", month: "short" })} to ${dateLabel(dates[dates.length - 1], { day: "numeric", month: "short" })}.`;
 }
 
 function openEntry(id = null, forcedType = null) {
@@ -516,7 +534,12 @@ function saveShiftForm() {
   if (!form.reportValidity()) return;
   const shift = shiftFromForm();
   const existingIndex = state.shifts.findIndex((item) => item.id === shift.id);
-  if (existingIndex >= 0) state.shifts[existingIndex] = shift; else state.shifts.push(shift);
+  if (existingIndex >= 0) {
+    state.shifts[existingIndex] = shift;
+  } else {
+    const dates = batchDates(shift.date, form.elements.repeat?.value || "once");
+    dates.forEach((date, index) => state.shifts.push({ ...shift, id: index === 0 ? shift.id : uid("shift"), date }));
+  }
   saveState();
   selectedDate = shift.date;
   calendarMonth = startOfMonth(parseDate(shift.date));
