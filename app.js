@@ -11,8 +11,11 @@ const defaultState = {
     currency: "AUD",
     hourlyRate: 35,
     taxRate: 20,
+    taxMethod: "percent",
+    fixedFortnightTax: 0,
     superRate: 12,
     standardFortnightHours: 76,
+    fortnightTaxableAllowance: 0,
     fortnightAnchor: "",
     salarySacrificeEnabled: false,
     salarySacrificeType: "fortnightly",
@@ -199,6 +202,11 @@ function salarySacrificeAmount(gross, periodDays) {
   return Math.min(gross, amount);
 }
 
+function taxableAllowanceAmount(periodDays, hasEarnings) {
+  if (!hasEarnings) return 0;
+  return Math.max(0, Number(state.settings.fortnightTaxableAllowance) || 0) * periodDays / 14;
+}
+
 function periodPayBreakdown(shifts) {
   return shifts.reduce((total, shift) => {
     const pay = shiftPayBreakdown(shift);
@@ -215,13 +223,18 @@ function periodPayBreakdown(shifts) {
   }, { scheduledHours: 0, breakHours: 0, paidHours: 0, basePay: 0, premiumPay: 0, gross: 0, superable: 0, overtimeHours: 0, overrideCount: 0 });
 }
 
-function financialSummary(gross, periodDays, superableGross = gross) {
+function financialSummary(ordinaryGross, periodDays, superableGross = ordinaryGross) {
+  const taxableAllowance = taxableAllowanceAmount(periodDays, ordinaryGross > 0);
+  const gross = ordinaryGross + taxableAllowance;
   const sacrifice = salarySacrificeAmount(gross, periodDays);
   const taxable = Math.max(0, gross - sacrifice);
-  const tax = taxable * Number(state.settings.taxRate) / 100;
+  const estimatedTax = state.settings.taxMethod === "fixed"
+    ? Math.max(0, Number(state.settings.fixedFortnightTax) || 0) * periodDays / 14
+    : taxable * Number(state.settings.taxRate) / 100;
+  const tax = Math.min(taxable, estimatedTax);
   const employerSuper = superableGross * Number(state.settings.superRate) / 100;
   const sacrificedToSuper = state.settings.salarySacrificeDestination === "super" ? sacrifice : 0;
-  return { sacrifice, taxable, tax, net: gross - sacrifice - tax, employerSuper, totalSuper: employerSuper + sacrificedToSuper };
+  return { ordinaryGross, taxableAllowance, gross, sacrifice, taxable, tax, net: gross - sacrifice - tax, employerSuper, totalSuper: employerSuper + sacrificedToSuper };
 }
 
 function statisticsRange() {
@@ -270,9 +283,9 @@ function renderOverview() {
   const range = statisticsRange();
   const periodShifts = shiftsForRange(range.start, range.end);
   const pay = periodPayBreakdown(periodShifts);
-  const gross = pay.gross;
   const hours = pay.paidHours;
-  const finances = financialSummary(gross, range.days, pay.superable);
+  const finances = financialSummary(pay.gross, range.days, pay.superable);
+  const gross = finances.gross;
   const todayShifts = shiftsForDate(todayISO());
   const forecast = calculateForecast();
   const chart = periodEarningsPath(periodShifts, range.start, range.end, 120, 10);
@@ -303,8 +316,9 @@ function renderPayAudit(pay, finances) {
     <div><span>Paid hours</span><strong>${pay.paidHours.toFixed(2)} h</strong><small>${esc(hourCopy)}</small></div>
     <div><span>Base earnings</span><strong>${money(pay.basePay)}</strong><small>Paid hours at each shift's base rate</small></div>
     <div><span>Penalty and overtime uplift</span><strong>${money(pay.premiumPay)}</strong><small>${state.settings.overtimeEnabled ? `${pay.overtimeHours.toFixed(2)} overtime hours included` : "Daily overtime is off; weekend and shift penalties may apply"}</small></div>
-    <div><span>Estimated deductions</span><strong>-${money(finances.tax + finances.sacrifice)}</strong><small>Flat tax estimate plus salary sacrifice</small></div>
-  </div><div class="pay-audit-total"><span>Estimated take-home</span><strong>${money(finances.net)}</strong></div></div>`;
+    <div><span>Taxable allowances</span><strong>${money(finances.taxableAllowance)}</strong><small>Recurring allowance added before deductions</small></div>
+    <div><span>Estimated deductions</span><strong>-${money(finances.tax + finances.sacrifice)}</strong><small>PAYG estimate plus salary sacrifice</small></div>
+  </div><div class="pay-audit-lines"><span>Total taxable payments <strong>${money(finances.gross)}</strong></span><span>Taxable income after sacrifice <strong>${money(finances.taxable)}</strong></span><span>${state.settings.taxMethod === "fixed" ? "Fixed PAYG estimate" : `${state.settings.taxRate}% tax estimate`} <strong>-${money(finances.tax)}</strong></span></div><div class="pay-audit-total"><span>Estimated take-home</span><strong>${money(finances.net)}</strong></div></div>`;
 }
 
 function shiftRow(shift) {
@@ -333,9 +347,11 @@ function calculateForecast() {
   const superableRatio = completedPay.gross ? completedPay.superable / completedPay.gross : bookedPay.gross ? bookedPay.superable / bookedPay.gross : 1;
   const superableProjection = monthProjection === booked ? bookedPay.superable : monthProjection * superableRatio;
   const nextDate = addDays(today, 30);
-  const next30 = sum(state.shifts.filter((shift) => shift.date >= todayISO() && parseDate(shift.date) <= nextDate), shiftPay);
+  const next30Shifts = state.shifts.filter((shift) => shift.date >= todayISO() && parseDate(shift.date) <= nextDate);
+  const next30Pay = periodPayBreakdown(next30Shifts);
   const finances = financialSummary(monthProjection, daysInMonth, superableProjection);
-  return { month: monthProjection, next30, net: finances.net, super: finances.totalSuper };
+  const next30Finances = financialSummary(next30Pay.gross, 30, next30Pay.superable);
+  return { month: finances.gross, next30: next30Finances.gross, net: finances.net, super: finances.totalSuper };
 }
 
 function earningsPath(shifts, date) {
@@ -444,12 +460,14 @@ function renderStatistics() {
   const range = statisticsRange();
   const shifts = shiftsForRange(range.start, range.end);
   const pay = periodPayBreakdown(shifts);
-  const gross = pay.gross;
   const hours = pay.paidHours;
-  const finances = financialSummary(gross, range.days, pay.superable);
-  const avgShift = shifts.length ? gross / shifts.length : 0;
-  const avgHourly = hours ? gross / hours : 0;
-  const previousGross = sum(shiftsForRange(range.previousStart, range.previousEnd), shiftPay);
+  const finances = financialSummary(pay.gross, range.days, pay.superable);
+  const gross = finances.gross;
+  const avgShift = shifts.length ? pay.gross / shifts.length : 0;
+  const avgHourly = hours ? pay.gross / hours : 0;
+  const previousShifts = shiftsForRange(range.previousStart, range.previousEnd);
+  const previousPay = periodPayBreakdown(previousShifts);
+  const previousGross = financialSummary(previousPay.gross, range.days, previousPay.superable).gross;
   const change = previousGross ? (gross - previousGross) / previousGross * 100 : 0;
   const path = periodEarningsPath(shifts, range.start, range.end);
   const highlights = statisticsHighlights(shifts);
@@ -516,10 +534,12 @@ function renderSettings() {
   return `${header("Settings", "Private and on-device")}
     <section><div class="section-heading"><div><h2>Profile and pay</h2><p class="subtle">Australian defaults, fully adjustable</p></div></div><div class="card settings-group">
       ${settingInput("Your name", "Used only for the greeting", "name", state.settings.name, "text")}
-      ${settingInput("Base hourly rate", "Australian dollars per hour", "hourlyRate", state.settings.hourlyRate, "number", "0.01")}
-      ${settingInput("Estimated tax", "For planning only", "taxRate", state.settings.taxRate, "number", "0.1", "%")}
+      ${settingInput("Base hourly rate", "Use extra decimals when payroll displays a rounded rate", "hourlyRate", state.settings.hourlyRate, "number", "0.0001")}
+      ${settingSelect("PAYG estimate", "Percentage or a known fortnightly withholding", "taxMethod", state.settings.taxMethod, [{ value: "percent", label: "Percentage" }, { value: "fixed", label: "Fixed / fortnight" }])}
+      ${state.settings.taxMethod === "fixed" ? settingInput("Fixed PAYG", "Tax withheld on a normal fortnightly payslip", "fixedFortnightTax", state.settings.fixedFortnightTax, "number", "0.01", "A$") : settingInput("Estimated tax", "Simple planning percentage", "taxRate", state.settings.taxRate, "number", "0.1", "%")}
       ${settingInput("Super guarantee", "Default set to 12%", "superRate", state.settings.superRate, "number", "0.1", "%")}
       ${settingInput("Standard fortnight", "Your normal paid hours per pay cycle", "standardFortnightHours", state.settings.standardFortnightHours, "number", "0.1", "h")}
+      ${settingInput("Taxable allowance", "Recurring taxable allowance each fortnight", "fortnightTaxableAllowance", state.settings.fortnightTaxableAllowance, "number", "0.01", "A$")}
       ${settingInput("Fortnight starts", "First day of your employer pay cycle", "fortnightAnchor", state.settings.fortnightAnchor || localISO(currentMonday()), "date")}
       ${settingInput("Default unpaid break", "Used for new shifts", "defaultBreak", state.settings.defaultBreak, "number", "5", "min")}
     </div></section>
@@ -573,7 +593,7 @@ function openShift(id = null, date = selectedDate || todayISO()) {
     <section class="form-section"><h3>${icon("calendar")} Date</h3><div class="form-card card"><label class="field"><span>Shift date</span><input name="date" type="date" value="${shift.date}" required></label><div class="quick-choice-grid date-choices"><button type="button" class="template-button" data-action="set-shift-date" data-offset="0">Today</button><button type="button" class="template-button" data-action="set-shift-date" data-offset="1">Tomorrow</button><button type="button" class="template-button" data-action="set-shift-date" data-offset="2">Day after tomorrow</button></div></div></section>
     ${existing ? "" : `<section class="form-section"><h3>${icon("calendar")} Batch add</h3><div class="form-card card"><label class="field"><span>Repeat this shift</span><select name="repeat"><option value="once">This day only</option><option value="weekdays-fortnight">Weekdays for 2 weeks</option><option value="daily-week">Every day for 1 week</option><option value="weekdays-month">Weekdays for 4 weeks</option><option value="weekly-month">Same weekday for 4 weeks</option></select></label><div class="notice batch-note">${icon("info")}<span id="batchSummary">One shift will be added.</span></div></div></section>`}
     <section class="form-section"><h3>${icon("clock")} Working time</h3><div class="form-card card"><div class="form-grid"><label class="field"><span>Start</span><input name="start" type="time" value="${shift.start}" required></label><label class="field"><span>End</span><input name="end" type="time" value="${shift.end}" required></label></div><label class="field"><span>Unpaid break (minutes)</span><input name="breakMinutes" type="number" min="0" step="1" value="${shift.breakMinutes}"></label><div class="quick-choice-grid break-choices">${[0, 15, 30, 45, 60].map((minutes) => `<button type="button" class="template-button" data-action="set-break" data-minutes="${minutes}">${minutes ? `${minutes} min` : "None"}</button>`).join("")}</div><label class="field payroll-hours-field"><span>Paid hours override (optional)</span><input name="paidHours" type="number" min="0" step="0.01" value="${Number(shift.paidHours) > 0 ? shift.paidHours : ""}" placeholder="Calculated from times above"><small>Use the paid hours shown by payroll when they differ from roster times.</small></label></div></section>
-    <section class="form-section"><h3>${icon("money")} Pay estimate</h3><div class="form-card card"><label class="field"><span>Hourly wage (A$)</span><input name="wage" type="number" min="0" step="0.01" value="${shift.wage}"></label><div class="shift-toggle-row"><div class="content"><strong>Calculate premiums</strong><small>Weekend, evening, public holiday, and overtime</small></div><input class="toggle" name="premiums" type="checkbox" ${shift.premiums ? "checked" : ""}></div><div class="shift-toggle-row"><div class="content"><strong>Public holiday</strong><small>Use your configured public holiday multiplier</small></div><input class="toggle" name="publicHoliday" type="checkbox" ${shift.publicHoliday ? "checked" : ""}></div></div></section>
+    <section class="form-section"><h3>${icon("money")} Pay estimate</h3><div class="form-card card"><label class="field"><span>Hourly wage (A$)</span><input name="wage" type="number" min="0" step="0.0001" value="${shift.wage}"><small>Payroll may calculate with more decimals than it prints on the payslip.</small></label><div class="shift-toggle-row"><div class="content"><strong>Calculate premiums</strong><small>Weekend, evening, public holiday, and overtime</small></div><input class="toggle" name="premiums" type="checkbox" ${shift.premiums ? "checked" : ""}></div><div class="shift-toggle-row"><div class="content"><strong>Public holiday</strong><small>Use your configured public holiday multiplier</small></div><input class="toggle" name="publicHoliday" type="checkbox" ${shift.publicHoliday ? "checked" : ""}></div></div></section>
     <section class="form-section"><h3>${icon("receipt")} Notes</h3><div class="form-card card"><label class="field"><span>Additional info (optional)</span><textarea name="notes">${esc(shift.notes)}</textarea></label></div></section>
     <section class="form-section"><h3>${icon("calendar")} Templates</h3><div class="form-card card"><div class="template-row">${state.templates.map((template) => `<button type="button" class="template-button" data-action="apply-template" data-id="${template.id}">${esc(template.name)}</button>`).join("")}</div><div class="action-row"><button type="button" class="secondary-button" data-action="save-template">Save as template</button>${existing ? `<button type="button" class="danger-button" data-action="delete-shift" data-id="${existing.id}">Delete</button>` : ""}</div></div></section>
   </form>`;
