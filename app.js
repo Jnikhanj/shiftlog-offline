@@ -12,6 +12,7 @@ const defaultState = {
     hourlyRate: 35,
     taxRate: 20,
     superRate: 12,
+    standardFortnightHours: 76,
     fortnightAnchor: "",
     salarySacrificeEnabled: false,
     salarySacrificeType: "fortnightly",
@@ -22,6 +23,7 @@ const defaultState = {
     accent: "#111111",
     background: "none",
     premiumsEnabled: true,
+    overtimeEnabled: false,
     saturdayMultiplier: 1.25,
     sundayMultiplier: 1.5,
     publicHolidayMultiplier: 2.25,
@@ -46,7 +48,7 @@ let view = "overview";
 let entryTab = "overview";
 let entryFilter = "all";
 let calendarMonth = startOfMonth(new Date());
-let statisticsPeriod = "month";
+let statisticsPeriod = "fortnight";
 let statisticsAnchor = new Date();
 let selectedDate = todayISO();
 let toastTimer;
@@ -142,13 +144,18 @@ function minutesBetween(start, end) {
 }
 
 function shiftHours(shift) {
+  const paidHours = Number(shift.paidHours);
+  if (paidHours > 0) return paidHours;
   return Math.max(0, (minutesBetween(shift.start, shift.end) - Number(shift.breakMinutes || 0)) / 60);
 }
 
-function shiftPay(shift) {
+function shiftPayBreakdown(shift) {
   const hours = shiftHours(shift);
   const rate = Number(shift.wage || state.settings.hourlyRate);
-  if (!shift.premiums || !state.settings.premiumsEnabled) return hours * rate;
+  const basePay = hours * rate;
+  if (!shift.premiums || !state.settings.premiumsEnabled) {
+    return { hours, basePay, premiumPay: 0, gross: basePay, superable: basePay, overtimeHours: 0 };
+  }
 
   const day = parseDate(shift.date).getDay();
   let dayMultiplier = 1;
@@ -157,17 +164,26 @@ function shiftPay(shift) {
   else if (day === 0) dayMultiplier = Number(state.settings.sundayMultiplier);
   else if (shift.start >= state.settings.eveningStart) dayMultiplier = Number(state.settings.eveningMultiplier);
 
-  const overtimeAfter = Number(state.settings.overtimeAfter);
-  const doubleAfter = Math.max(overtimeAfter, Number(state.settings.doubleAfter));
-  const regular = Math.min(hours, overtimeAfter);
-  const overtime = Math.min(Math.max(hours - overtimeAfter, 0), doubleAfter - overtimeAfter);
-  const doubleTime = Math.max(hours - doubleAfter, 0);
-  return rate * (
-    regular * dayMultiplier +
-    overtime * Math.max(dayMultiplier, Number(state.settings.overtimeMultiplier)) +
-    doubleTime * Math.max(dayMultiplier, Number(state.settings.doubleMultiplier))
+  let regularHours = hours;
+  let overtimeHours = 0;
+  let doubleTimeHours = 0;
+  if (state.settings.overtimeEnabled) {
+    const overtimeAfter = Number(state.settings.overtimeAfter);
+    const doubleAfter = Math.max(overtimeAfter, Number(state.settings.doubleAfter));
+    regularHours = Math.min(hours, overtimeAfter);
+    overtimeHours = Math.min(Math.max(hours - overtimeAfter, 0), doubleAfter - overtimeAfter);
+    doubleTimeHours = Math.max(hours - doubleAfter, 0);
+  }
+  const ordinaryPay = regularHours * rate * dayMultiplier;
+  const overtimePay = rate * (
+    overtimeHours * Math.max(dayMultiplier, Number(state.settings.overtimeMultiplier)) +
+    doubleTimeHours * Math.max(dayMultiplier, Number(state.settings.doubleMultiplier))
   );
+  const gross = ordinaryPay + overtimePay;
+  return { hours, basePay, premiumPay: gross - basePay, gross, superable: ordinaryPay, overtimeHours: overtimeHours + doubleTimeHours };
 }
+
+function shiftPay(shift) { return shiftPayBreakdown(shift).gross; }
 
 function sum(items, getter) { return items.reduce((total, item) => total + getter(item), 0); }
 function shiftsForMonth(date) { const key = monthKey(date); return state.shifts.filter((shift) => shift.date.startsWith(key)); }
@@ -183,11 +199,27 @@ function salarySacrificeAmount(gross, periodDays) {
   return Math.min(gross, amount);
 }
 
-function financialSummary(gross, periodDays) {
+function periodPayBreakdown(shifts) {
+  return shifts.reduce((total, shift) => {
+    const pay = shiftPayBreakdown(shift);
+    total.scheduledHours += minutesBetween(shift.start, shift.end) / 60;
+    total.breakHours += Number(shift.breakMinutes || 0) / 60;
+    total.paidHours += pay.hours;
+    total.basePay += pay.basePay;
+    total.premiumPay += pay.premiumPay;
+    total.gross += pay.gross;
+    total.superable += pay.superable;
+    total.overtimeHours += pay.overtimeHours;
+    if (Number(shift.paidHours) > 0) total.overrideCount += 1;
+    return total;
+  }, { scheduledHours: 0, breakHours: 0, paidHours: 0, basePay: 0, premiumPay: 0, gross: 0, superable: 0, overtimeHours: 0, overrideCount: 0 });
+}
+
+function financialSummary(gross, periodDays, superableGross = gross) {
   const sacrifice = salarySacrificeAmount(gross, periodDays);
   const taxable = Math.max(0, gross - sacrifice);
   const tax = taxable * Number(state.settings.taxRate) / 100;
-  const employerSuper = gross * Number(state.settings.superRate) / 100;
+  const employerSuper = superableGross * Number(state.settings.superRate) / 100;
   const sacrificedToSuper = state.settings.salarySacrificeDestination === "super" ? sacrifice : 0;
   return { sacrifice, taxable, tax, net: gross - sacrifice - tax, employerSuper, totalSuper: employerSuper + sacrificedToSuper };
 }
@@ -235,22 +267,26 @@ function render() {
 }
 
 function renderOverview() {
-  const now = new Date();
-  const monthShifts = shiftsForMonth(now);
-  const gross = sum(monthShifts, shiftPay);
-  const hours = sum(monthShifts, shiftHours);
-  const monthDays = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
-  const finances = financialSummary(gross, monthDays);
+  const range = statisticsRange();
+  const periodShifts = shiftsForRange(range.start, range.end);
+  const pay = periodPayBreakdown(periodShifts);
+  const gross = pay.gross;
+  const hours = pay.paidHours;
+  const finances = financialSummary(gross, range.days, pay.superable);
   const todayShifts = shiftsForDate(todayISO());
   const forecast = calculateForecast();
-  const chart = earningsPath(monthShifts, now);
+  const chart = periodEarningsPath(periodShifts, range.start, range.end, 120, 10);
+  const targetHours = statisticsPeriod === "fortnight" ? Number(state.settings.standardFortnightHours) : Number(state.settings.standardFortnightHours) * range.days / 14;
+  const isCurrent = todayISO() >= localISO(range.start) && todayISO() <= localISO(range.end);
   return `${header(`${greeting()}${state.settings.name ? `, ${state.settings.name}` : ""}`, dateLabel(todayISO(), { weekday: "long", day: "numeric", month: "long" }))}
+    <div class="segmented overview-period-toggle"><button data-stat-period="fortnight" class="${statisticsPeriod === "fortnight" ? "is-active" : ""}">Fortnight</button><button data-stat-period="month" class="${statisticsPeriod === "month" ? "is-active" : ""}">Month</button></div>
     <section class="hero-card card">
-      <div class="hero-top"><div><p class="subtle">${monthLabel(now)}</p><span class="pill is-dark">Current</span></div><button class="link-button" data-view="statistics">Statistics</button></div>
+      <div class="hero-top"><div><p class="subtle">${range.label}</p><span class="pill is-dark">${isCurrent ? "Current" : "Selected"}</span></div><div class="hero-period-actions"><button class="icon-button" data-action="stats-prev" aria-label="Previous ${statisticsPeriod}">${icon("back")}</button><button class="icon-button" data-action="stats-next" aria-label="Next ${statisticsPeriod}">${icon("chevron")}</button></div></div>
       <p class="eyebrow" style="margin-top:20px">Gross earnings</p><div class="metric-big">${money(gross)}</div>
-      <svg class="hero-chart" viewBox="0 0 600 120" preserveAspectRatio="none"><path class="fill" d="${chart.fill}"/><path d="${chart.line}"/></svg>
-      <div class="summary-row"><div class="mini-metric"><strong>${hours.toFixed(1)}</strong><span>Hours</span></div><div class="mini-metric"><strong>${monthShifts.length}</strong><span>Shifts</span></div><div class="mini-metric"><strong>${money(finances.totalSuper, 0)}</strong><span>Super</span></div></div>
+      <svg class="hero-chart" viewBox="0 0 600 120" preserveAspectRatio="none"><path class="fill" d="${chart} L 600 120 L 0 120 Z"/><path d="${chart}"/></svg>
+      <div class="summary-row"><div class="mini-metric"><strong>${hours.toFixed(1)}</strong><span>of ${targetHours.toFixed(1)} hours</span></div><div class="mini-metric"><strong>${periodShifts.length}</strong><span>Shifts</span></div><div class="mini-metric"><strong>${money(finances.totalSuper, 0)}</strong><span>Super est.</span></div></div>
     </section>
+    <section class="section"><div class="section-heading"><div><h2>Pay calculation</h2><p class="subtle">See exactly how the estimate is built</p></div><button class="link-button" data-view="statistics">Full statistics</button></div>${renderPayAudit(pay, finances)}</section>
     <section class="section"><div class="section-heading"><div><h2>Today</h2><p class="subtle">Quick overview</p></div></div>${todayShifts.length ? `<div class="card list">${todayShifts.map(shiftRow).join("")}</div>` : `<div class="today-card card"><div><div class="today-icon">${icon("calendar")}</div><h2>Off</h2><p class="subtle">No shifts planned</p><button class="primary-button" data-action="add-shift">Plan a shift</button></div></div>`}</section>
     <section class="section"><div class="section-heading"><div><h2>Forecasts</h2><p class="subtle">Based on your current work pattern</p></div></div><div class="forecast-strip">
       ${forecastCard("This month", forecast.month, "Scheduled shifts plus a projection based on earnings recorded so far this month.")}
@@ -259,6 +295,16 @@ function renderOverview() {
       ${forecastCard("Estimated super", forecast.super, state.settings.salarySacrificeEnabled && state.settings.salarySacrificeDestination === "super" ? "Employer super plus your forecast salary sacrifice." : `${state.settings.superRate}% employer super on forecast gross earnings.`)}
     </div></section>
     <section class="section"><div class="section-heading"><div><h2>Active goals</h2><p class="subtle">Track earnings and hours</p></div><button class="link-button" data-action="add-goal">Add goal</button></div>${renderGoals(gross, hours)}</section>`;
+}
+
+function renderPayAudit(pay, finances) {
+  const hourCopy = pay.overrideCount ? `${pay.overrideCount} shift${pay.overrideCount === 1 ? " uses" : "s use"} a paid-hours override` : `${pay.scheduledHours.toFixed(1)} scheduled less ${pay.breakHours.toFixed(1)} unpaid break hours`;
+  return `<div class="card pay-audit"><div class="pay-audit-grid">
+    <div><span>Paid hours</span><strong>${pay.paidHours.toFixed(2)} h</strong><small>${esc(hourCopy)}</small></div>
+    <div><span>Base earnings</span><strong>${money(pay.basePay)}</strong><small>Paid hours at each shift's base rate</small></div>
+    <div><span>Penalty and overtime uplift</span><strong>${money(pay.premiumPay)}</strong><small>${state.settings.overtimeEnabled ? `${pay.overtimeHours.toFixed(2)} overtime hours included` : "Daily overtime is off; weekend and shift penalties may apply"}</small></div>
+    <div><span>Estimated deductions</span><strong>-${money(finances.tax + finances.sacrifice)}</strong><small>Flat tax estimate plus salary sacrifice</small></div>
+  </div><div class="pay-audit-total"><span>Estimated take-home</span><strong>${money(finances.net)}</strong></div></div>`;
 }
 
 function shiftRow(shift) {
@@ -276,15 +322,19 @@ function forecastCard(title, value, copy) {
 function calculateForecast() {
   const today = new Date();
   const month = shiftsForMonth(today);
-  const booked = sum(month, shiftPay);
+  const bookedPay = periodPayBreakdown(month);
+  const booked = bookedPay.gross;
   const elapsed = Math.max(1, today.getDate());
   const daysInMonth = new Date(today.getFullYear(), today.getMonth() + 1, 0).getDate();
   const completed = month.filter((shift) => shift.date <= todayISO());
-  const projected = completed.length ? sum(completed, shiftPay) / elapsed * daysInMonth : booked;
+  const completedPay = periodPayBreakdown(completed);
+  const projected = completed.length ? completedPay.gross / elapsed * daysInMonth : booked;
   const monthProjection = Math.max(booked, projected);
+  const superableRatio = completedPay.gross ? completedPay.superable / completedPay.gross : bookedPay.gross ? bookedPay.superable / bookedPay.gross : 1;
+  const superableProjection = monthProjection === booked ? bookedPay.superable : monthProjection * superableRatio;
   const nextDate = addDays(today, 30);
   const next30 = sum(state.shifts.filter((shift) => shift.date >= todayISO() && parseDate(shift.date) <= nextDate), shiftPay);
-  const finances = financialSummary(monthProjection, daysInMonth);
+  const finances = financialSummary(monthProjection, daysInMonth, superableProjection);
   return { month: monthProjection, next30, net: finances.net, super: finances.totalSuper };
 }
 
@@ -300,14 +350,14 @@ function earningsPath(shifts, date) {
   return { line, fill: `${line} L 600 120 L 0 120 Z` };
 }
 
-function periodEarningsPath(shifts, start, end) {
+function periodEarningsPath(shifts, start, end, height = 220, padding = 15) {
   const days = daysBetween(start, end) + 1;
   const daily = Array(days).fill(0);
   shifts.forEach((shift) => { daily[daysBetween(start, parseDate(shift.date))] += shiftPay(shift); });
   let running = 0;
   const cumulative = daily.map((value) => (running += value));
   const max = Math.max(...cumulative, 1);
-  const points = cumulative.map((value, index) => [index / Math.max(days - 1, 1) * 600, 205 - value / max * 190]);
+  const points = cumulative.map((value, index) => [index / Math.max(days - 1, 1) * 600, height - padding - value / max * (height - padding * 2)]);
   return `M ${points.map((point) => point.join(" ")).join(" L ")}`;
 }
 
@@ -393,9 +443,10 @@ function renderBudgets(expenses) {
 function renderStatistics() {
   const range = statisticsRange();
   const shifts = shiftsForRange(range.start, range.end);
-  const gross = sum(shifts, shiftPay);
-  const hours = sum(shifts, shiftHours);
-  const finances = financialSummary(gross, range.days);
+  const pay = periodPayBreakdown(shifts);
+  const gross = pay.gross;
+  const hours = pay.paidHours;
+  const finances = financialSummary(gross, range.days, pay.superable);
   const avgShift = shifts.length ? gross / shifts.length : 0;
   const avgHourly = hours ? gross / hours : 0;
   const previousGross = sum(shiftsForRange(range.previousStart, range.previousEnd), shiftPay);
@@ -468,6 +519,7 @@ function renderSettings() {
       ${settingInput("Base hourly rate", "Australian dollars per hour", "hourlyRate", state.settings.hourlyRate, "number", "0.01")}
       ${settingInput("Estimated tax", "For planning only", "taxRate", state.settings.taxRate, "number", "0.1", "%")}
       ${settingInput("Super guarantee", "Default set to 12%", "superRate", state.settings.superRate, "number", "0.1", "%")}
+      ${settingInput("Standard fortnight", "Your normal paid hours per pay cycle", "standardFortnightHours", state.settings.standardFortnightHours, "number", "0.1", "h")}
       ${settingInput("Fortnight starts", "First day of your employer pay cycle", "fortnightAnchor", state.settings.fortnightAnchor || localISO(currentMonday()), "date")}
       ${settingInput("Default unpaid break", "Used for new shifts", "defaultBreak", state.settings.defaultBreak, "number", "5", "min")}
     </div></section>
@@ -479,6 +531,7 @@ function renderSettings() {
     </div><div class="notice" style="margin-top:12px">${icon("info")}<span>Salary sacrifice is deducted before the app estimates tax. Confirm the arrangement and tax treatment with your employer or adviser.</span></div></section>
     <section class="section"><div class="section-heading"><div><h2>Premium calculations</h2><p class="subtle">Match these to your award or agreement</p></div></div><div class="card settings-group">
       ${settingToggle("Calculate premiums", "Apply multipliers to new estimates", "premiumsEnabled", state.settings.premiumsEnabled)}
+      ${settingToggle("Calculate overtime per shift", "Enable only when your award or agreement uses a daily threshold", "overtimeEnabled", state.settings.overtimeEnabled)}
       ${settingInput("Saturday multiplier", "Example: 1.25x", "saturdayMultiplier", state.settings.saturdayMultiplier, "number", "0.05", "x")}
       ${settingInput("Sunday multiplier", "Example: 1.5x", "sundayMultiplier", state.settings.sundayMultiplier, "number", "0.05", "x")}
       ${settingInput("Public holiday", "Example: 2.25x", "publicHolidayMultiplier", state.settings.publicHolidayMultiplier, "number", "0.05", "x")}
@@ -512,14 +565,14 @@ function actionSetting(title, copy, action, iconName, danger = false) { return `
 
 function openShift(id = null, date = selectedDate || todayISO()) {
   const existing = state.shifts.find((shift) => shift.id === id);
-  const shift = existing || { id: "", title: "Shift", location: "", date, start: "09:00", end: "17:00", breakMinutes: state.settings.defaultBreak, wage: state.settings.hourlyRate, premiums: state.settings.premiumsEnabled, publicHoliday: false, notes: "", colour: state.settings.accent };
+  const shift = existing || { id: "", title: "Shift", location: "", date, start: "09:00", end: "17:00", breakMinutes: state.settings.defaultBreak, paidHours: 0, wage: state.settings.hourlyRate, premiums: state.settings.premiumsEnabled, publicHoliday: false, notes: "", colour: state.settings.accent };
   shiftDialog.innerHTML = `<form id="shiftForm" class="sheet-content"><div class="sheet-header"><button type="button" data-action="close-dialog">Cancel</button><h2>${existing ? "Edit shift" : "New shift"}</h2><button type="button" data-action="save-shift">${icon("check")} Save</button></div>
     <div class="estimate-card card"><div><span class="subtle">Estimated earnings</span><strong id="shiftEstimate">${money(shiftPay(shift))}</strong></div><div><span class="pill" id="shiftHours">${shiftHours(shift).toFixed(1)} h</span><span class="pill" style="margin-top:7px">${shift.breakMinutes} min break</span></div></div>
     <input type="hidden" name="id" value="${esc(shift.id)}">
     <section class="form-section"><h3>${icon("briefcase")} Title and location</h3><div class="form-card card"><label class="field"><span>Title</span><input name="title" value="${esc(shift.title)}" required></label><label class="field"><span>Location (optional)</span><input name="location" value="${esc(shift.location)}"></label><span class="field"><span>Colour</span><span class="colour-row">${colours.map((colour) => `<button type="button" class="colour-choice ${shift.colour === colour ? "is-active" : ""}" data-action="choose-shift-colour" data-colour="${colour}" style="--choice:${colour}"></button>`).join("")}</span><input type="hidden" name="colour" value="${esc(shift.colour)}"></span></div></section>
     <section class="form-section"><h3>${icon("calendar")} Date</h3><div class="form-card card"><label class="field"><span>Shift date</span><input name="date" type="date" value="${shift.date}" required></label><div class="quick-choice-grid date-choices"><button type="button" class="template-button" data-action="set-shift-date" data-offset="0">Today</button><button type="button" class="template-button" data-action="set-shift-date" data-offset="1">Tomorrow</button><button type="button" class="template-button" data-action="set-shift-date" data-offset="2">Day after tomorrow</button></div></div></section>
-    ${existing ? "" : `<section class="form-section"><h3>${icon("calendar")} Batch add</h3><div class="form-card card"><label class="field"><span>Repeat this shift</span><select name="repeat"><option value="once">This day only</option><option value="daily-week">Every day for 1 week</option><option value="weekdays-month">Weekdays for 4 weeks</option><option value="weekly-month">Same weekday for 4 weeks</option></select></label><div class="notice batch-note">${icon("info")}<span id="batchSummary">One shift will be added.</span></div></div></section>`}
-    <section class="form-section"><h3>${icon("clock")} Working time</h3><div class="form-card card"><div class="form-grid"><label class="field"><span>Start</span><input name="start" type="time" value="${shift.start}" required></label><label class="field"><span>End</span><input name="end" type="time" value="${shift.end}" required></label></div><label class="field"><span>Unpaid break (minutes)</span><input name="breakMinutes" type="number" min="0" step="5" value="${shift.breakMinutes}"></label><div class="quick-choice-grid break-choices">${[0, 15, 30, 45, 60].map((minutes) => `<button type="button" class="template-button" data-action="set-break" data-minutes="${minutes}">${minutes ? `${minutes} min` : "None"}</button>`).join("")}</div></div></section>
+    ${existing ? "" : `<section class="form-section"><h3>${icon("calendar")} Batch add</h3><div class="form-card card"><label class="field"><span>Repeat this shift</span><select name="repeat"><option value="once">This day only</option><option value="weekdays-fortnight">Weekdays for 2 weeks</option><option value="daily-week">Every day for 1 week</option><option value="weekdays-month">Weekdays for 4 weeks</option><option value="weekly-month">Same weekday for 4 weeks</option></select></label><div class="notice batch-note">${icon("info")}<span id="batchSummary">One shift will be added.</span></div></div></section>`}
+    <section class="form-section"><h3>${icon("clock")} Working time</h3><div class="form-card card"><div class="form-grid"><label class="field"><span>Start</span><input name="start" type="time" value="${shift.start}" required></label><label class="field"><span>End</span><input name="end" type="time" value="${shift.end}" required></label></div><label class="field"><span>Unpaid break (minutes)</span><input name="breakMinutes" type="number" min="0" step="1" value="${shift.breakMinutes}"></label><div class="quick-choice-grid break-choices">${[0, 15, 30, 45, 60].map((minutes) => `<button type="button" class="template-button" data-action="set-break" data-minutes="${minutes}">${minutes ? `${minutes} min` : "None"}</button>`).join("")}</div><label class="field payroll-hours-field"><span>Paid hours override (optional)</span><input name="paidHours" type="number" min="0" step="0.01" value="${Number(shift.paidHours) > 0 ? shift.paidHours : ""}" placeholder="Calculated from times above"><small>Use the paid hours shown by payroll when they differ from roster times.</small></label></div></section>
     <section class="form-section"><h3>${icon("money")} Pay estimate</h3><div class="form-card card"><label class="field"><span>Hourly wage (A$)</span><input name="wage" type="number" min="0" step="0.01" value="${shift.wage}"></label><div class="shift-toggle-row"><div class="content"><strong>Calculate premiums</strong><small>Weekend, evening, public holiday, and overtime</small></div><input class="toggle" name="premiums" type="checkbox" ${shift.premiums ? "checked" : ""}></div><div class="shift-toggle-row"><div class="content"><strong>Public holiday</strong><small>Use your configured public holiday multiplier</small></div><input class="toggle" name="publicHoliday" type="checkbox" ${shift.publicHoliday ? "checked" : ""}></div></div></section>
     <section class="form-section"><h3>${icon("receipt")} Notes</h3><div class="form-card card"><label class="field"><span>Additional info (optional)</span><textarea name="notes">${esc(shift.notes)}</textarea></label></div></section>
     <section class="form-section"><h3>${icon("calendar")} Templates</h3><div class="form-card card"><div class="template-row">${state.templates.map((template) => `<button type="button" class="template-button" data-action="apply-template" data-id="${template.id}">${esc(template.name)}</button>`).join("")}</div><div class="action-row"><button type="button" class="secondary-button" data-action="save-template">Save as template</button>${existing ? `<button type="button" class="danger-button" data-action="delete-shift" data-id="${existing.id}">Delete</button>` : ""}</div></div></section>
@@ -531,13 +584,18 @@ function openShift(id = null, date = selectedDate || todayISO()) {
 function shiftFromForm() {
   const form = document.querySelector("#shiftForm");
   const data = new FormData(form);
-  return { id: data.get("id") || uid("shift"), title: data.get("title").trim() || "Shift", location: data.get("location").trim(), date: data.get("date"), start: data.get("start"), end: data.get("end"), breakMinutes: Number(data.get("breakMinutes") || 0), wage: Number(data.get("wage") || state.settings.hourlyRate), premiums: data.get("premiums") === "on", publicHoliday: data.get("publicHoliday") === "on", notes: data.get("notes").trim(), colour: data.get("colour") || state.settings.accent };
+  return { id: data.get("id") || uid("shift"), title: data.get("title").trim() || "Shift", location: data.get("location").trim(), date: data.get("date"), start: data.get("start"), end: data.get("end"), breakMinutes: Number(data.get("breakMinutes") || 0), paidHours: Number(data.get("paidHours") || 0), wage: Number(data.get("wage") || state.settings.hourlyRate), premiums: data.get("premiums") === "on", publicHoliday: data.get("publicHoliday") === "on", notes: data.get("notes").trim(), colour: data.get("colour") || state.settings.accent };
 }
 
 function batchDates(startDate, repeat) {
   const start = parseDate(startDate);
   if (repeat === "daily-week") return Array.from({ length: 7 }, (_, index) => localISO(addDays(start, index)));
   if (repeat === "weekly-month") return Array.from({ length: 4 }, (_, index) => localISO(addDays(start, index * 7)));
+  if (repeat === "weekdays-fortnight") {
+    return Array.from({ length: 14 }, (_, index) => addDays(start, index))
+      .filter((date) => ![0, 6].includes(date.getDay()))
+      .map(localISO);
+  }
   if (repeat === "weekdays-month") {
     return Array.from({ length: 28 }, (_, index) => addDays(start, index))
       .filter((date) => ![0, 6].includes(date.getDay()))
@@ -647,8 +705,8 @@ function saveGoalForm() {
 }
 
 function exportCsv() {
-  const rows = [["Date", "Title", "Location", "Start", "End", "Break minutes", "Hours", "Hourly rate AUD", "Gross estimate AUD", "Notes"]];
-  state.shifts.slice().sort((a, b) => a.date.localeCompare(b.date)).forEach((shift) => rows.push([shift.date, shift.title, shift.location, shift.start, shift.end, shift.breakMinutes, shiftHours(shift).toFixed(2), shift.wage, shiftPay(shift).toFixed(2), shift.notes]));
+  const rows = [["Date", "Title", "Location", "Start", "End", "Break minutes", "Paid hours override", "Calculated paid hours", "Hourly rate AUD", "Gross estimate AUD", "Notes"]];
+  state.shifts.slice().sort((a, b) => a.date.localeCompare(b.date)).forEach((shift) => rows.push([shift.date, shift.title, shift.location, shift.start, shift.end, shift.breakMinutes, shift.paidHours || "", shiftHours(shift).toFixed(2), shift.wage, shiftPay(shift).toFixed(2), shift.notes]));
   const csv = rows.map((row) => row.map((cell) => `"${String(cell ?? "").replaceAll('"', '""')}"`).join(",")).join("\n");
   download(`shiftlog-shifts-${todayISO()}.csv`, csv, "text/csv;charset=utf-8");
 }
@@ -679,7 +737,7 @@ document.addEventListener("click", (event) => {
   if (action === "set-break") { document.querySelector("#shiftForm").elements.breakMinutes.value = actionTarget.dataset.minutes; updateShiftEstimate(); }
   if (action === "set-shift-date") { document.querySelector("#shiftForm").elements.date.value = localISO(addDays(new Date(), Number(actionTarget.dataset.offset))); updateShiftEstimate(); }
   if (action === "apply-template") { const template = state.templates.find((item) => item.id === id); const form = document.querySelector("#shiftForm"); if (template) Object.entries(template).forEach(([key, value]) => { if (!["id", "name"].includes(key) && form.elements[key]) form.elements[key].value = value; }); form.querySelectorAll(".colour-choice").forEach((button) => button.classList.toggle("is-active", button.dataset.colour === template.colour)); updateShiftEstimate(); }
-  if (action === "save-template") { const shift = shiftFromForm(); const name = shift.title || "Shift template"; state.templates.push({ id: uid("template"), name, title: shift.title, location: shift.location, start: shift.start, end: shift.end, breakMinutes: shift.breakMinutes, colour: shift.colour }); saveState(); showToast("Template saved"); }
+  if (action === "save-template") { const shift = shiftFromForm(); const name = shift.title || "Shift template"; state.templates.push({ id: uid("template"), name, title: shift.title, location: shift.location, start: shift.start, end: shift.end, breakMinutes: shift.breakMinutes, paidHours: shift.paidHours, colour: shift.colour }); saveState(); showToast("Template saved"); }
   if (action === "delete-template") { state.templates = state.templates.filter((template) => template.id !== id); saveState(); render(); }
   if (action === "delete-shift") { state.shifts = state.shifts.filter((shift) => shift.id !== id); saveState(); shiftDialog.close(); render(); showToast("Shift deleted"); }
   if (action === "delete-entry") { state.transactions = state.transactions.filter((entry) => entry.id !== id); saveState(); entryDialog.close(); render(); }
