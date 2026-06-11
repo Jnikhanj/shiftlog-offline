@@ -12,6 +12,11 @@ const defaultState = {
     hourlyRate: 35,
     taxRate: 20,
     superRate: 12,
+    fortnightAnchor: "",
+    salarySacrificeEnabled: false,
+    salarySacrificeType: "fortnightly",
+    salarySacrificeValue: 0,
+    salarySacrificeDestination: "super",
     defaultBreak: 30,
     theme: "light",
     accent: "#111111",
@@ -41,6 +46,8 @@ let view = "overview";
 let entryTab = "overview";
 let entryFilter = "all";
 let calendarMonth = startOfMonth(new Date());
+let statisticsPeriod = "month";
+let statisticsAnchor = new Date();
 let selectedDate = todayISO();
 let toastTimer;
 
@@ -101,6 +108,8 @@ function startOfMonth(date) { return new Date(date.getFullYear(), date.getMonth(
 function addDays(date, days) { const next = new Date(date); next.setDate(next.getDate() + days); return next; }
 function addMonths(date, months) { return new Date(date.getFullYear(), date.getMonth() + months, 1, 12); }
 function monthKey(date) { return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`; }
+function daysBetween(start, end) { return Math.round((parseDate(localISO(end)) - parseDate(localISO(start))) / 86400000); }
+function currentMonday() { const date = new Date(); const day = date.getDay(); return addDays(date, day === 0 ? -6 : 1 - day); }
 
 function dateLabel(value, options = { day: "numeric", month: "short", year: "numeric" }) {
   return new Intl.DateTimeFormat(state.settings.locale, options).format(parseDate(value));
@@ -160,12 +169,43 @@ function shiftPay(shift) {
   );
 }
 
-function shiftNet(shift) { return shiftPay(shift) * (1 - Number(state.settings.taxRate) / 100); }
 function sum(items, getter) { return items.reduce((total, item) => total + getter(item), 0); }
 function shiftsForMonth(date) { const key = monthKey(date); return state.shifts.filter((shift) => shift.date.startsWith(key)); }
+function shiftsForRange(start, end) { const from = localISO(start); const to = localISO(end); return state.shifts.filter((shift) => shift.date >= from && shift.date <= to); }
 function shiftsForDate(date) { return state.shifts.filter((shift) => shift.date === date).sort((a, b) => a.start.localeCompare(b.start)); }
 function transactionsForMonth(date) { const key = monthKey(date); return state.transactions.filter((entry) => entry.date.startsWith(key)); }
 function greeting() { const hour = new Date().getHours(); return hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening"; }
+
+function salarySacrificeAmount(gross, periodDays) {
+  if (!state.settings.salarySacrificeEnabled || gross <= 0) return 0;
+  const value = Math.max(0, Number(state.settings.salarySacrificeValue) || 0);
+  const amount = state.settings.salarySacrificeType === "percent" ? gross * value / 100 : value * periodDays / 14;
+  return Math.min(gross, amount);
+}
+
+function financialSummary(gross, periodDays) {
+  const sacrifice = salarySacrificeAmount(gross, periodDays);
+  const taxable = Math.max(0, gross - sacrifice);
+  const tax = taxable * Number(state.settings.taxRate) / 100;
+  const employerSuper = gross * Number(state.settings.superRate) / 100;
+  const sacrificedToSuper = state.settings.salarySacrificeDestination === "super" ? sacrifice : 0;
+  return { sacrifice, taxable, tax, net: gross - sacrifice - tax, employerSuper, totalSuper: employerSuper + sacrificedToSuper };
+}
+
+function statisticsRange() {
+  if (statisticsPeriod === "month") {
+    const start = startOfMonth(statisticsAnchor);
+    const end = new Date(start.getFullYear(), start.getMonth() + 1, 0, 12);
+    const previousStart = addMonths(start, -1);
+    const previousEnd = new Date(previousStart.getFullYear(), previousStart.getMonth() + 1, 0, 12);
+    return { start, end, previousStart, previousEnd, days: end.getDate(), label: monthLabel(start), comparison: "previous month" };
+  }
+  const anchor = state.settings.fortnightAnchor ? parseDate(state.settings.fortnightAnchor) : currentMonday();
+  const cycle = Math.floor(daysBetween(anchor, statisticsAnchor) / 14);
+  const start = addDays(anchor, cycle * 14);
+  const end = addDays(start, 13);
+  return { start, end, previousStart: addDays(start, -14), previousEnd: addDays(start, -1), days: 14, label: `${dateLabel(localISO(start), { day: "numeric", month: "short" })} - ${dateLabel(localISO(end), { day: "numeric", month: "short", year: "numeric" })}`, comparison: "previous fortnight" };
+}
 
 function applyAppearance() {
   document.documentElement.dataset.theme = state.settings.theme;
@@ -199,6 +239,8 @@ function renderOverview() {
   const monthShifts = shiftsForMonth(now);
   const gross = sum(monthShifts, shiftPay);
   const hours = sum(monthShifts, shiftHours);
+  const monthDays = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+  const finances = financialSummary(gross, monthDays);
   const todayShifts = shiftsForDate(todayISO());
   const forecast = calculateForecast();
   const chart = earningsPath(monthShifts, now);
@@ -207,14 +249,14 @@ function renderOverview() {
       <div class="hero-top"><div><p class="subtle">${monthLabel(now)}</p><span class="pill is-dark">Current</span></div><button class="link-button" data-view="statistics">Statistics</button></div>
       <p class="eyebrow" style="margin-top:20px">Gross earnings</p><div class="metric-big">${money(gross)}</div>
       <svg class="hero-chart" viewBox="0 0 600 120" preserveAspectRatio="none"><path class="fill" d="${chart.fill}"/><path d="${chart.line}"/></svg>
-      <div class="summary-row"><div class="mini-metric"><strong>${hours.toFixed(1)}</strong><span>Hours</span></div><div class="mini-metric"><strong>${monthShifts.length}</strong><span>Shifts</span></div><div class="mini-metric"><strong>${money(gross * state.settings.superRate / 100, 0)}</strong><span>Super</span></div></div>
+      <div class="summary-row"><div class="mini-metric"><strong>${hours.toFixed(1)}</strong><span>Hours</span></div><div class="mini-metric"><strong>${monthShifts.length}</strong><span>Shifts</span></div><div class="mini-metric"><strong>${money(finances.totalSuper, 0)}</strong><span>Super</span></div></div>
     </section>
     <section class="section"><div class="section-heading"><div><h2>Today</h2><p class="subtle">Quick overview</p></div></div>${todayShifts.length ? `<div class="card list">${todayShifts.map(shiftRow).join("")}</div>` : `<div class="today-card card"><div><div class="today-icon">${icon("calendar")}</div><h2>Off</h2><p class="subtle">No shifts planned</p><button class="primary-button" data-action="add-shift">Plan a shift</button></div></div>`}</section>
     <section class="section"><div class="section-heading"><div><h2>Forecasts</h2><p class="subtle">Based on your current work pattern</p></div></div><div class="forecast-strip">
       ${forecastCard("This month", forecast.month, "Scheduled shifts plus a projection based on earnings recorded so far this month.")}
       ${forecastCard("Next 30 days", forecast.next30, "Total estimated earnings from shifts already scheduled in the next 30 days.")}
-      ${forecastCard("After estimated tax", forecast.net, `Monthly forecast after setting aside your chosen ${state.settings.taxRate}% tax estimate.`)}
-      ${forecastCard("Estimated super", forecast.super, `${state.settings.superRate}% of the forecast monthly gross earnings.`)}
+      ${forecastCard("Estimated take-home", forecast.net, `Forecast after salary sacrifice and your chosen ${state.settings.taxRate}% tax estimate.`)}
+      ${forecastCard("Estimated super", forecast.super, state.settings.salarySacrificeEnabled && state.settings.salarySacrificeDestination === "super" ? "Employer super plus your forecast salary sacrifice." : `${state.settings.superRate}% employer super on forecast gross earnings.`)}
     </div></section>
     <section class="section"><div class="section-heading"><div><h2>Active goals</h2><p class="subtle">Track earnings and hours</p></div><button class="link-button" data-action="add-goal">Add goal</button></div>${renderGoals(gross, hours)}</section>`;
 }
@@ -242,7 +284,8 @@ function calculateForecast() {
   const monthProjection = Math.max(booked, projected);
   const nextDate = addDays(today, 30);
   const next30 = sum(state.shifts.filter((shift) => shift.date >= todayISO() && parseDate(shift.date) <= nextDate), shiftPay);
-  return { month: monthProjection, next30, net: monthProjection * (1 - state.settings.taxRate / 100), super: monthProjection * state.settings.superRate / 100 };
+  const finances = financialSummary(monthProjection, daysInMonth);
+  return { month: monthProjection, next30, net: finances.net, super: finances.totalSuper };
 }
 
 function earningsPath(shifts, date) {
@@ -255,6 +298,17 @@ function earningsPath(shifts, date) {
   const points = cumulative.map((value, index) => [index / Math.max(days - 1, 1) * 600, 110 - value / max * 95]);
   const line = `M ${points.map((point) => point.join(" ")).join(" L ")}`;
   return { line, fill: `${line} L 600 120 L 0 120 Z` };
+}
+
+function periodEarningsPath(shifts, start, end) {
+  const days = daysBetween(start, end) + 1;
+  const daily = Array(days).fill(0);
+  shifts.forEach((shift) => { daily[daysBetween(start, parseDate(shift.date))] += shiftPay(shift); });
+  let running = 0;
+  const cumulative = daily.map((value) => (running += value));
+  const max = Math.max(...cumulative, 1);
+  const points = cumulative.map((value, index) => [index / Math.max(days - 1, 1) * 600, 205 - value / max * 190]);
+  return `M ${points.map((point) => point.join(" ")).join(" L ")}`;
 }
 
 function renderGoals(gross, hours) {
@@ -337,32 +391,35 @@ function renderBudgets(expenses) {
 }
 
 function renderStatistics() {
-  const shifts = shiftsForMonth(calendarMonth);
+  const range = statisticsRange();
+  const shifts = shiftsForRange(range.start, range.end);
   const gross = sum(shifts, shiftPay);
   const hours = sum(shifts, shiftHours);
-  const net = sum(shifts, shiftNet);
+  const finances = financialSummary(gross, range.days);
   const avgShift = shifts.length ? gross / shifts.length : 0;
   const avgHourly = hours ? gross / hours : 0;
-  const comparisonMonth = addMonths(calendarMonth, -1);
-  const previousGross = sum(shiftsForMonth(comparisonMonth), shiftPay);
+  const previousGross = sum(shiftsForRange(range.previousStart, range.previousEnd), shiftPay);
   const change = previousGross ? (gross - previousGross) / previousGross * 100 : 0;
-  const path = earningsPath(shifts, calendarMonth);
+  const path = periodEarningsPath(shifts, range.start, range.end);
   const highlights = statisticsHighlights(shifts);
   const score = performanceScore(shifts, gross, hours);
-  return `${header("Statistics", monthLabel(calendarMonth))}
-    <div class="month-switcher card"><button class="round-button" data-action="month-prev">${icon("back")}</button><strong>${monthLabel(calendarMonth)}</strong><button class="round-button" data-action="month-next">${icon("chevron")}</button></div>
-    <section class="card chart-card"><div class="section-heading"><div><h2>Income</h2><p class="subtle">Cumulative gross earnings</p></div><span class="pill">${change >= 0 ? "+" : ""}${change.toFixed(0)}%</span></div><div class="metric-big">${money(gross, 0)}</div><svg class="line-chart" viewBox="0 0 600 220" preserveAspectRatio="none"><path class="grid" d="M0 55H600M0 110H600M0 165H600M0 215H600"/><path d="${path.line.replaceAll("110", "205").replaceAll("120", "220")}"/></svg></section>
+  const netRatio = gross ? finances.net / gross * 100 : 0;
+  return `${header("Statistics", range.label)}
+    <div class="segmented statistics-period-toggle"><button data-stat-period="fortnight" class="${statisticsPeriod === "fortnight" ? "is-active" : ""}">Fortnight</button><button data-stat-period="month" class="${statisticsPeriod === "month" ? "is-active" : ""}">Month</button></div>
+    <div class="month-switcher card"><button class="round-button" data-action="stats-prev" aria-label="Previous ${statisticsPeriod}">${icon("back")}</button><strong>${range.label}</strong><button class="round-button" data-action="stats-next" aria-label="Next ${statisticsPeriod}">${icon("chevron")}</button></div>
+    <section class="card chart-card"><div class="section-heading"><div><h2>Income</h2><p class="subtle">Compared with the ${range.comparison}</p></div><span class="pill">${change >= 0 ? "+" : ""}${change.toFixed(0)}%</span></div><div class="metric-big">${money(gross, 0)}</div><svg class="line-chart" viewBox="0 0 600 220" preserveAspectRatio="none"><path class="grid" d="M0 55H600M0 110H600M0 165H600M0 215H600"/><path d="${path}"/></svg></section>
     <section class="section"><div class="section-heading"><div><h2>Key metrics</h2><p class="subtle">Everything is available offline</p></div></div><div class="metric-strip">
       ${metricCard("Gross available", money(gross), "Before deductions", "money")}
       ${metricCard("Average hourly wage", money(avgHourly), "Gross per hour", "clock")}
       ${metricCard("Work hours", `${hours.toFixed(1)} h`, `${shifts.length} shifts`, "clock")}
       ${metricCard("Average per shift", money(avgShift), "Gross per shift", "chart")}
-      ${metricCard("Estimated net", money(net), `${state.settings.taxRate}% tax set aside`, "check")}
-      ${metricCard("Estimated super", money(gross * state.settings.superRate / 100), `${state.settings.superRate}% of gross`, "briefcase")}
+      ${metricCard("Estimated take-home", money(finances.net), "After sacrifice and estimated tax", "check")}
+      ${metricCard("Salary sacrifice", money(finances.sacrifice), state.settings.salarySacrificeEnabled ? `Directed to ${state.settings.salarySacrificeDestination === "super" ? "super" : "other benefit"}` : "Not enabled", "briefcase")}
+      ${metricCard("Estimated super", money(finances.totalSuper), state.settings.salarySacrificeEnabled && state.settings.salarySacrificeDestination === "super" ? "Employer super plus sacrifice" : `${state.settings.superRate}% employer super`, "briefcase")}
     </div></section>
-    <section class="section card card-pad"><div class="section-heading"><div><h2>Weekly overview</h2><p class="subtle">Earnings by weekday and week</p></div></div>${renderHeatmap(shifts)}</section>
+    <section class="section card card-pad"><div class="section-heading"><div><h2>${statisticsPeriod === "fortnight" ? "Fortnight overview" : "Weekly overview"}</h2><p class="subtle">Earnings by day and week</p></div></div>${renderHeatmap(shifts, range)}</section>
     <section class="section card card-pad"><div class="section-heading"><div><h2>Statistics highlights</h2><p class="subtle">Focused on what matters</p></div></div><div class="stat-grid">
-      ${statTile("Top weekday", highlights.weekday)}${statTile("Top shift", highlights.shift)}${statTile("Top location", highlights.location)}${statTile("Premiums share", highlights.premiumShare)}${statTile("Net ratio", `${(100 - state.settings.taxRate).toFixed(0)}%`)}${statTile("Average shift", shifts.length ? `${(hours / shifts.length).toFixed(1)} h` : "No data")}
+      ${statTile("Top weekday", highlights.weekday)}${statTile("Top shift", highlights.shift)}${statTile("Top location", highlights.location)}${statTile("Premiums share", highlights.premiumShare)}${statTile("Take-home ratio", `${netRatio.toFixed(0)}%`)}${statTile("Average shift", shifts.length ? `${(hours / shifts.length).toFixed(1)} h` : "No data")}
     </div></section>
     <section class="section score-card card"><div><p class="eyebrow">Performance score</p><div class="metric-big">${score}<small>/100</small></div><p class="subtle">Based on consistency, recorded hours, and progress.</p></div><div class="score-ring" style="--score:${score}%" data-score="${score}"></div></section>`;
 }
@@ -370,11 +427,14 @@ function renderStatistics() {
 function metricCard(title, value, copy, iconName) { return `<article class="metric-card card"><span class="pill">${icon(iconName)} Included</span><div class="metric-big" style="font-size:40px;margin-top:22px">${value}</div><h3>${esc(title)}</h3><p class="subtle">${esc(copy)}</p></article>`; }
 function statTile(title, value) { return `<article class="stat-card" style="background:var(--surface-muted);border-radius:18px"><span>${esc(title)}</span><strong>${esc(value || "No data")}</strong></article>`; }
 
-function renderHeatmap(shifts) {
-  const first = calendarStart(calendarMonth);
-  const weeks = Array.from({ length: 6 }, (_, week) => Array.from({ length: 7 }, (_, day) => addDays(first, week * 7 + day)));
-  const max = Math.max(...weeks.flat().map((date) => sum(shiftsForDate(localISO(date)), shiftPay)), 1);
-  return `<div class="heatmap"><span></span>${["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].map((day) => `<span class="label">${day}</span>`).join("")}${weeks.map((week, index) => `<span class="label">W${index + 1}</span>${week.map((date) => { const amount = sum(shiftsForDate(localISO(date)), shiftPay); const level = amount ? .15 + amount / max * .85 : .05; return `<span class="heat-cell" title="${dateLabel(localISO(date))}: ${money(amount)}" style="--level:${level}"></span>`; }).join("")}`).join("")}</div>`;
+function renderHeatmap(shifts, range) {
+  const first = statisticsPeriod === "month" ? calendarStart(range.start) : range.start;
+  const weekCount = statisticsPeriod === "month" ? 6 : 2;
+  const weeks = Array.from({ length: weekCount }, (_, week) => Array.from({ length: 7 }, (_, day) => addDays(first, week * 7 + day)));
+  const amountForDate = (date) => sum(shifts.filter((shift) => shift.date === localISO(date)), shiftPay);
+  const max = Math.max(...weeks.flat().map(amountForDate), 1);
+  const weekdayHeadings = weeks[0].map((date) => new Intl.DateTimeFormat(state.settings.locale, { weekday: "short" }).format(date).slice(0, 2));
+  return `<div class="heatmap"><span></span>${weekdayHeadings.map((day) => `<span class="label">${day}</span>`).join("")}${weeks.map((week, index) => `<span class="label">W${index + 1}</span>${week.map((date) => { const amount = amountForDate(date); const level = amount ? .15 + amount / max * .85 : .05; return `<span class="heat-cell" title="${dateLabel(localISO(date))}: ${money(amount)}" style="--level:${level}"></span>`; }).join("")}`).join("")}</div>`;
 }
 
 function statisticsHighlights(shifts) {
@@ -408,8 +468,15 @@ function renderSettings() {
       ${settingInput("Base hourly rate", "Australian dollars per hour", "hourlyRate", state.settings.hourlyRate, "number", "0.01")}
       ${settingInput("Estimated tax", "For planning only", "taxRate", state.settings.taxRate, "number", "0.1", "%")}
       ${settingInput("Super guarantee", "Default set to 12%", "superRate", state.settings.superRate, "number", "0.1", "%")}
+      ${settingInput("Fortnight starts", "First day of your employer pay cycle", "fortnightAnchor", state.settings.fortnightAnchor || localISO(currentMonday()), "date")}
       ${settingInput("Default unpaid break", "Used for new shifts", "defaultBreak", state.settings.defaultBreak, "number", "5", "min")}
     </div></section>
+    <section class="section"><div class="section-heading"><div><h2>Salary sacrifice</h2><p class="subtle">Optional pre-tax contribution or employer benefit</p></div></div><div class="card settings-group">
+      ${settingToggle("Use salary sacrifice", "Include it in take-home and tax estimates", "salarySacrificeEnabled", state.settings.salarySacrificeEnabled)}
+      ${settingSelect("Calculation", "Choose how your amount is claimed", "salarySacrificeType", state.settings.salarySacrificeType, [{ value: "fortnightly", label: "A$ / fortnight" }, { value: "percent", label: "% of gross" }])}
+      ${settingInput("Sacrifice amount", state.settings.salarySacrificeType === "percent" ? "Percentage of gross earnings" : "Fixed amount each fortnight", "salarySacrificeValue", state.settings.salarySacrificeValue, "number", "0.01", state.settings.salarySacrificeType === "percent" ? "%" : "A$")}
+      ${settingSelect("Destination", "Controls whether it adds to super totals", "salarySacrificeDestination", state.settings.salarySacrificeDestination, [{ value: "super", label: "Super" }, { value: "other", label: "Other benefit" }])}
+    </div><div class="notice" style="margin-top:12px">${icon("info")}<span>Salary sacrifice is deducted before the app estimates tax. Confirm the arrangement and tax treatment with your employer or adviser.</span></div></section>
     <section class="section"><div class="section-heading"><div><h2>Premium calculations</h2><p class="subtle">Match these to your award or agreement</p></div></div><div class="card settings-group">
       ${settingToggle("Calculate premiums", "Apply multipliers to new estimates", "premiumsEnabled", state.settings.premiumsEnabled)}
       ${settingInput("Saturday multiplier", "Example: 1.25x", "saturdayMultiplier", state.settings.saturdayMultiplier, "number", "0.05", "x")}
@@ -422,7 +489,7 @@ function renderSettings() {
       ${settingInput("Double time begins", "Hours in one shift", "doubleAfter", state.settings.doubleAfter, "number", "0.5", "h")}
       ${settingInput("Double time multiplier", "Second overtime tier", "doubleMultiplier", state.settings.doubleMultiplier, "number", "0.05", "x")}
     </div><div class="notice" style="margin-top:12px">${icon("info")}<span>Penalty and overtime rules depend on your Australian award, enterprise agreement, and employment type. ShiftLog provides estimates and keeps every rate editable.</span></div></section>
-    <section class="section"><div class="section-heading"><div><h2>Appearance and theme</h2><p class="subtle">Monochrome by default, with optional accents</p></div></div><div class="card card-pad"><div class="settings-row" style="padding:0 0 15px"><div class="content"><strong>Dark mode</strong><small>Switch between light and dark</small></div><input class="toggle" type="checkbox" data-setting="theme" ${state.settings.theme === "dark" ? "checked" : ""}></div><h3 style="margin-top:18px">Accent colour</h3><div class="theme-grid">${colours.map((colour) => `<button class="theme-swatch ${state.settings.accent === colour ? "is-active" : ""}" style="--swatch:${colour}" data-action="set-accent" data-colour="${colour}" aria-label="Use ${colour}"></button>`).join("")}</div><div class="action-row"><button class="secondary-button" data-action="choose-background">Custom background</button>${state.settings.background !== "none" ? `<button class="secondary-button danger" data-action="remove-background">Remove</button>` : ""}</div></div></section>
+    <section class="section"><div class="section-heading"><div><h2>Appearance</h2><p class="subtle">Theme, accent, and background</p></div></div><div class="card appearance-card"><div class="appearance-top"><div><strong>Dark mode</strong><small>Light or dark appearance</small></div><input class="toggle" type="checkbox" data-setting="theme" ${state.settings.theme === "dark" ? "checked" : ""}></div><div class="theme-grid compact-theme-grid">${colours.map((colour) => `<button class="theme-swatch ${state.settings.accent === colour ? "is-active" : ""}" style="--swatch:${colour}" data-action="set-accent" data-colour="${colour}" aria-label="Use ${colour}"></button>`).join("")}</div><div class="compact-actions"><button class="secondary-button" data-action="choose-background">${state.settings.background === "none" ? "Add background" : "Change background"}</button>${state.settings.background !== "none" ? `<button class="secondary-button danger" data-action="remove-background">Remove</button>` : ""}</div></div></section>
     <section class="section"><div class="section-heading"><div><h2>Shift templates</h2><p class="subtle">Reusable titles, hours, breaks, and colours</p></div></div><div class="card list">${state.templates.map((template) => `<div class="list-row"><span class="status-dot" style="--item-colour:${template.colour}"></span><span class="content"><strong>${esc(template.name)}</strong><span>${timeLabel(template.start)} - ${timeLabel(template.end)} / ${template.breakMinutes} min break</span></span><button class="icon-button" data-action="delete-template" data-id="${template.id}">${icon("trash")}</button></div>`).join("")}<button class="list-row" data-action="add-shift"><span class="leading">${icon("plus")}</span><span class="content"><strong>Create a template</strong><span>Open a shift and choose Save as template</span></span></button></div></section>
     <section class="section"><div class="section-heading"><div><h2>Backup and export</h2><p class="subtle">Your data never needs an account</p></div></div><div class="card settings-group">
       ${actionSetting("Download backup", "All app data as JSON", "download-backup", "download")}
@@ -436,6 +503,9 @@ function renderSettings() {
 
 function settingInput(title, copy, key, value, type, step = "", suffix = "") {
   return `<div class="settings-row"><div class="content"><label for="setting-${key}">${esc(title)}</label><small>${esc(copy)}</small></div><div class="setting-control"><input id="setting-${key}" data-setting="${key}" type="${type}" value="${esc(value)}" ${step ? `step="${step}"` : ""}>${suffix ? `<span class="setting-suffix">${suffix}</span>` : `<span class="setting-suffix" aria-hidden="true"></span>`}</div></div>`;
+}
+function settingSelect(title, copy, key, value, options) {
+  return `<div class="settings-row"><div class="content"><label for="setting-${key}">${esc(title)}</label><small>${esc(copy)}</small></div><div class="setting-control setting-select"><select id="setting-${key}" data-setting="${key}">${options.map((option) => `<option value="${option.value}" ${value === option.value ? "selected" : ""}>${esc(option.label)}</option>`).join("")}</select></div></div>`;
 }
 function settingToggle(title, copy, key, checked) { return `<div class="settings-row"><div class="content"><strong>${esc(title)}</strong><small>${esc(copy)}</small></div><input class="toggle" data-setting="${key}" type="checkbox" ${checked ? "checked" : ""}></div>`; }
 function actionSetting(title, copy, action, iconName, danger = false) { return `<button class="list-row ${danger ? "danger" : ""}" data-action="${action}"><span class="leading">${icon(iconName)}</span><span class="content"><strong>${esc(title)}</strong><span>${esc(copy)}</span></span>${icon("chevron")}</button>`; }
@@ -597,6 +667,7 @@ document.addEventListener("click", (event) => {
   if (action === "save-goal") saveGoalForm();
   if (action === "close-dialog") actionTarget.closest("dialog").close();
   if (action === "month-prev" || action === "month-next") { calendarMonth = addMonths(calendarMonth, action === "month-prev" ? -1 : 1); selectedDate = localISO(calendarMonth); render(); }
+  if (action === "stats-prev" || action === "stats-next") { const direction = action === "stats-prev" ? -1 : 1; statisticsAnchor = statisticsPeriod === "month" ? addMonths(statisticsAnchor, direction) : addDays(statisticsAnchor, direction * 14); render(); }
   if (action === "select-date") { selectedDate = actionTarget.dataset.date; render(); }
   if (action === "add-entry") openEntry();
   if (action === "edit-entry") openEntry(id);
@@ -628,6 +699,8 @@ document.addEventListener("click", (event) => {
   if (tab) { entryTab = tab.dataset.entryTab; render(); }
   const filter = event.target.closest("[data-entry-filter]");
   if (filter) { entryFilter = filter.dataset.entryFilter; render(); }
+  const period = event.target.closest("[data-stat-period]");
+  if (period) { statisticsPeriod = period.dataset.statPeriod; statisticsAnchor = new Date(); render(); }
 });
 
 document.addEventListener("change", (event) => {
@@ -639,6 +712,13 @@ document.addEventListener("change", (event) => {
   else if (input.type === "number") state.settings[key] = Number(input.value);
   else state.settings[key] = input.value;
   saveState(); applyAppearance(); render();
+});
+
+document.addEventListener("input", (event) => {
+  const input = event.target.closest("[data-setting]");
+  if (!input || input.type === "checkbox" || input.tagName === "SELECT") return;
+  state.settings[input.dataset.setting] = input.type === "number" ? Number(input.value) : input.value;
+  saveState();
 });
 
 shiftDialog.addEventListener("input", updateShiftEstimate);
