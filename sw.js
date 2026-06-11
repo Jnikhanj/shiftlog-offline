@@ -1,9 +1,9 @@
-const CACHE = "shiftlog-offline-v1-2-1";
+const CACHE = "shiftlog-offline-v1-3-0";
 const APP_SHELL = [
   "./",
   "./index.html",
-  "./styles.css?v=1.2.1",
-  "./app.js?v=1.2.1",
+  "./styles.css?v=1.3.0",
+  "./app.js?v=1.3.0",
   "./manifest.webmanifest",
   "./icon.svg",
   "./icon-180.png"
